@@ -2,6 +2,8 @@
 
 import argparse
 import getpass
+import math
+import os
 import secrets
 import shutil
 import string
@@ -11,15 +13,8 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from vault import (
-    VaultError,
-    add_entry,
-    delete_entry,
-    get_entry,
-    list_entries,
-    load,
-    save,
-)
+from crypto import zeroize
+from vault import VaultError, VaultSession
 
 DEFAULT_VAULT = "vault.vlt"
 
@@ -32,13 +27,38 @@ def generate_password(length: int = 20) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+def validate_clear_after(clear_after: float) -> float:
+    """Validate that clear_after is a finite positive number."""
+    if isinstance(clear_after, bool) or not isinstance(clear_after, (int, float)):
+        raise ValueError("--clear-after must be a positive finite number")
+    value = float(clear_after)
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError("--clear-after must be a positive finite number")
+    return value
+
+
+def prompt_new_master_password(
+    prompt_fn: Callable[[str], str] | None = None,
+) -> str:
+    """Prompt for and confirm a non-empty master password."""
+    ask = prompt_fn if prompt_fn is not None else getpass.getpass
+    master = ask("Master password: ")
+    if not master:
+        raise ValueError("Master password must not be empty")
+    confirm = ask("Confirm master password: ")
+    if master != confirm:
+        raise ValueError("Master passwords do not match")
+    return master
+
+
 def _detect_clipboard_commands() -> tuple[list[str], list[str]] | None:
-    if shutil.which("wl-copy"):
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
         return ["wl-copy"], ["wl-copy", "--clear"]
-    if shutil.which("xclip"):
-        return ["xclip", "-selection", "clipboard"], ["xclip", "-selection", "clipboard", "-i"]
-    if shutil.which("xsel"):
-        return ["xsel", "--clipboard", "--input"], ["xsel", "--clipboard", "--clear"]
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            return ["xclip", "-selection", "clipboard"], ["xclip", "-selection", "clipboard", "-i"]
+        if shutil.which("xsel"):
+            return ["xsel", "--clipboard", "--input"], ["xsel", "--clipboard", "--clear"]
     return None
 
 
@@ -53,9 +73,11 @@ def copy_to_clipboard(
     clear the clipboard so exiting the CLI does not cancel the clear timer. Never
     passes secrets in command-line arguments.
     """
+    delay = validate_clear_after(clear_after)
+
     if setter is not None:
         setter(text)
-        timer = threading.Timer(clear_after, lambda: setter(""))
+        timer = threading.Timer(delay, lambda: setter(""))
         timer.daemon = True
         timer.start()
         return True
@@ -65,26 +87,40 @@ def copy_to_clipboard(
         return False
 
     copy_cmd, clear_cmd = cmds
-    subprocess.run(copy_cmd, input=text.encode("utf-8"), check=True)
-
-    # Detached cleaner carries no secret data in argv or environment.
-    cleaner_code = (
-        "import subprocess, sys, time; "
-        f"time.sleep({float(clear_after)!r}); "
-        f"subprocess.run({clear_cmd!r}, input=b'', check=False, "
-        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
-    )
-    subprocess.Popen(
-        [sys.executable, "-c", cleaner_code],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    payload = bytearray(text.encode("utf-8"))
+    try:
+        subprocess.run(
+            copy_cmd,
+            input=bytes(payload),
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        # Detached cleaner carries no secret data in argv or environment.
+        cleaner_code = (
+            "import subprocess, time; "
+            f"time.sleep({delay!r}); "
+            f"subprocess.run({clear_cmd!r}, input=b'', check=False, "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)"
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", cleaner_code],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    finally:
+        zeroize(payload)
     return True
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    prompt_fn: Callable[[str], str] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(description="Encrypted CLI Password Vault")
     parser.add_argument("--vault", default=DEFAULT_VAULT, help="Path to vault file")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -111,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--length", type=int, default=20)
 
     args = parser.parse_args(argv)
+    ask = prompt_fn if prompt_fn is not None else getpass.getpass
 
     if args.cmd == "gen":
         try:
@@ -120,51 +157,66 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
 
+    if args.cmd == "get" and args.copy:
+        try:
+            validate_clear_after(args.clear_after)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
     vault_path = Path(args.vault)
     if args.cmd == "init" and vault_path.exists() and not args.force:
         print(f"Error: Vault already exists at {vault_path} (use --force to overwrite)", file=sys.stderr)
         return 1
 
-    master = getpass.getpass("Master password: ")
-
     try:
-        if args.cmd == "init":
-            save(vault_path, master, {})
-            print(f"Initialized vault at {vault_path}")
-            return 0
+        with VaultSession(vault_path) as session:
+            if args.cmd == "init":
+                master = prompt_new_master_password(prompt_fn=ask)
+                session.initialize(master)
+                print(f"Initialized vault at {vault_path}")
+                return 0
 
-        data = load(vault_path, master)
+            master = ask("Master password: ")
+            session.unlock(master)
 
-        if args.cmd == "add":
-            entry_pw = getpass.getpass("Entry password (leave blank to generate): ")
-            if not entry_pw:
-                entry_pw = generate_password()
-                print("Generated random password.")
-            add_entry(data, args.name, args.username, entry_pw, args.notes)
-            save(vault_path, master, data)
-            print(f"Saved '{args.name}'.")
-        elif args.cmd == "get":
-            entry = get_entry(data, args.name)
-            if not entry:
-                print(f"Entry '{args.name}' not found.", file=sys.stderr)
-                return 1
-            print(f"Username: {entry['username']}")
-            if args.copy and copy_to_clipboard(entry["password"], clear_after=args.clear_after):
-                print(f"Password copied to clipboard (auto-clearing in {args.clear_after:g}s).")
-            else:
-                print(f"Password: {entry['password']}")
-            if entry.get("notes"):
-                print(f"Notes: {entry['notes']}")
-        elif args.cmd == "list":
-            for name in list_entries(data):
-                print(name)
-        elif args.cmd == "delete":
-            if delete_entry(data, args.name):
-                save(vault_path, master, data)
-                print(f"Deleted '{args.name}'.")
-            else:
-                print(f"Entry '{args.name}' not found.", file=sys.stderr)
-                return 1
+            if args.cmd == "add":
+                entry_pw = ask("Entry password (leave blank to generate): ")
+                if not entry_pw:
+                    entry_pw = generate_password()
+                    print("Generated random password.")
+                session.add(args.name, args.username, entry_pw, args.notes)
+                session.save()
+                print(f"Saved '{args.name}'.")
+            elif args.cmd == "get":
+                entry = session.get(args.name)
+                if not entry:
+                    print(f"Entry '{args.name}' not found.", file=sys.stderr)
+                    return 1
+                if args.copy:
+                    if not copy_to_clipboard(entry["password"], clear_after=args.clear_after):
+                        print(
+                            "Error: Clipboard utility unavailable or failed; password not displayed.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    print(f"Username: {entry['username']}")
+                    print(f"Password copied to clipboard (auto-clearing in {args.clear_after:g}s).")
+                else:
+                    print(f"Username: {entry['username']}")
+                    print(f"Password: {entry['password']}")
+                if entry.get("notes"):
+                    print(f"Notes: {entry['notes']}")
+            elif args.cmd == "list":
+                for name in session.list():
+                    print(name)
+            elif args.cmd == "delete":
+                if session.delete(args.name):
+                    session.save()
+                    print(f"Deleted '{args.name}'.")
+                else:
+                    print(f"Entry '{args.name}' not found.", file=sys.stderr)
+                    return 1
     except (VaultError, FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

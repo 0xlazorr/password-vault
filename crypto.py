@@ -11,10 +11,10 @@ NONCE_LEN = 12
 KEY_LEN = 32
 
 MIN_TIME_COST = 1
-MAX_TIME_COST = 64
+MAX_TIME_COST = 16
 MIN_PARALLELISM = 1
-MAX_PARALLELISM = 64
-MAX_MEMORY_COST_KIB = 4 * 1024 * 1024  # 4 GiB upper safety bound
+MAX_PARALLELISM = 16
+MAX_MEMORY_COST_KIB = 512 * 1024  # 512 MiB pre-auth DoS cap
 
 
 def zeroize(buf: bytearray) -> None:
@@ -29,13 +29,26 @@ class Argon2Params:
     memory_cost: int = 65536  # 64 MiB in KiB
     parallelism: int = 4
 
-    def validate(self) -> None:
-        if not (MIN_TIME_COST <= self.time_cost <= MAX_TIME_COST):
+    def validate(
+        self,
+        *,
+        max_time_cost: int = MAX_TIME_COST,
+        max_memory_cost: int = MAX_MEMORY_COST_KIB,
+        max_parallelism: int = MAX_PARALLELISM,
+    ) -> None:
+        for field_name, value in (
+            ("time_cost", self.time_cost),
+            ("memory_cost", self.memory_cost),
+            ("parallelism", self.parallelism),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"Invalid Argon2 {field_name}: {value!r}")
+        if not (MIN_TIME_COST <= self.time_cost <= max_time_cost):
             raise ValueError(f"Invalid Argon2 time_cost: {self.time_cost}")
-        if not (MIN_PARALLELISM <= self.parallelism <= MAX_PARALLELISM):
+        if not (MIN_PARALLELISM <= self.parallelism <= max_parallelism):
             raise ValueError(f"Invalid Argon2 parallelism: {self.parallelism}")
         min_mem = 8 * self.parallelism
-        if not (min_mem <= self.memory_cost <= MAX_MEMORY_COST_KIB):
+        if not (min_mem <= self.memory_cost <= max_memory_cost):
             raise ValueError(f"Invalid Argon2 memory_cost: {self.memory_cost}")
 
 

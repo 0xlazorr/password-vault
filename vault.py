@@ -1,5 +1,6 @@
-"""Encrypted vault storage and in-memory operations."""
+"""Encrypted vault storage, explicit session FSM, and in-memory operations."""
 
+from enum import Enum
 import json
 import os
 import struct
@@ -7,7 +8,18 @@ import tempfile
 from pathlib import Path
 from cryptography.exceptions import InvalidTag
 
-from crypto import Argon2Params, NONCE_LEN, SALT_LEN, decrypt, derive_key, encrypt, zeroize
+from crypto import (
+    Argon2Params,
+    MAX_MEMORY_COST_KIB,
+    MAX_PARALLELISM,
+    MAX_TIME_COST,
+    NONCE_LEN,
+    SALT_LEN,
+    decrypt,
+    derive_key,
+    encrypt,
+    zeroize,
+)
 
 MAGIC = b"VLT1"
 VERSION = 1
@@ -28,6 +40,25 @@ class VaultFormatError(VaultError):
     """Raised when the vault file header or payload is malformed."""
 
 
+class VaultStateError(VaultError):
+    """Raised when an operation violates the VaultSession state machine."""
+
+
+class VaultState(Enum):
+    """Explicit lifecycle states for an in-memory vault session."""
+
+    LOCKED = "locked"
+    UNLOCKED = "unlocked"
+    DIRTY = "dirty"
+
+
+_VALID_TRANSITIONS: dict[VaultState, frozenset[VaultState]] = {
+    VaultState.LOCKED: frozenset({VaultState.UNLOCKED}),
+    VaultState.UNLOCKED: frozenset({VaultState.DIRTY, VaultState.LOCKED}),
+    VaultState.DIRTY: frozenset({VaultState.DIRTY, VaultState.UNLOCKED, VaultState.LOCKED}),
+}
+
+
 def _fsync_directory(directory: Path) -> None:
     dir_fd = os.open(str(directory), os.O_RDONLY)
     try:
@@ -36,8 +67,16 @@ def _fsync_directory(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def load(path: str | Path, password: str, params_override: Argon2Params | None = None) -> dict:
-    """Load and decrypt a vault file into a Python dict."""
+def load_with_params(
+    path: str | Path,
+    password: str,
+    params_override: Argon2Params | None = None,
+    *,
+    max_time_cost: int = MAX_TIME_COST,
+    max_memory_cost: int = MAX_MEMORY_COST_KIB,
+    max_parallelism: int = MAX_PARALLELISM,
+) -> tuple[dict, Argon2Params]:
+    """Load and decrypt a vault file, returning both the data dict and header KDF params."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"Vault file not found: {p}")
@@ -59,7 +98,11 @@ def load(path: str | Path, password: str, params_override: Argon2Params | None =
         time_cost=time_cost, memory_cost=memory_cost, parallelism=parallelism
     )
     try:
-        params.validate()
+        params.validate(
+            max_time_cost=max_time_cost,
+            max_memory_cost=max_memory_cost,
+            max_parallelism=max_parallelism,
+        )
     except ValueError as exc:
         raise VaultFormatError(f"Malformed Argon2 header parameters: {exc}") from exc
 
@@ -87,6 +130,27 @@ def load(path: str | Path, password: str, params_override: Argon2Params | None =
 
     if not isinstance(data, dict):
         raise VaultFormatError("Vault root must be a JSON object")
+    return data, params
+
+
+def load(
+    path: str | Path,
+    password: str,
+    params_override: Argon2Params | None = None,
+    *,
+    max_time_cost: int = MAX_TIME_COST,
+    max_memory_cost: int = MAX_MEMORY_COST_KIB,
+    max_parallelism: int = MAX_PARALLELISM,
+) -> dict:
+    """Load and decrypt a vault file into a Python dict."""
+    data, _ = load_with_params(
+        path,
+        password,
+        params_override=params_override,
+        max_time_cost=max_time_cost,
+        max_memory_cost=max_memory_cost,
+        max_parallelism=max_parallelism,
+    )
     return data
 
 
@@ -120,13 +184,17 @@ def save(path: str | Path, password: str, data: dict, params: Argon2Params | Non
     fd, tmp_name = tempfile.mkstemp(prefix=".vault_", dir=str(p.parent))
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as f:
+        f = os.fdopen(fd, "wb")
+        fd = -1
+        with f:
             f.write(blob)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_name, p)
         _fsync_directory(p.parent)
     except Exception:
+        if fd != -1:
+            os.close(fd)
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
@@ -151,3 +219,112 @@ def delete_entry(vault: dict, name: str) -> bool:
         del vault[name]
         return True
     return False
+
+
+class VaultSession:
+    """Explicit FSM managing vault lifecycle: LOCKED -> UNLOCKED -> DIRTY -> LOCKED.
+
+    Preserves the vault header's Argon2Params across subsequent saves and zeroizes
+    master password material when locked.
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._path = Path(path)
+        self._state = VaultState.LOCKED
+        self._entries: dict | None = None
+        self._params: Argon2Params | None = None
+        self._master_buf: bytearray | None = None
+
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def state(self) -> VaultState:
+        return self._state
+
+    @property
+    def params(self) -> Argon2Params | None:
+        return self._params
+
+    def _transition(self, target: VaultState) -> None:
+        allowed = _VALID_TRANSITIONS[self._state]
+        if target not in allowed:
+            raise VaultStateError(
+                f"Invalid vault session transition: {self._state.value} -> {target.value}"
+            )
+        self._state = target
+
+    def _require_unlocked(self) -> dict:
+        if self._state not in (VaultState.UNLOCKED, VaultState.DIRTY) or self._entries is None:
+            raise VaultStateError("Vault session is locked")
+        return self._entries
+
+    def initialize(self, password: str, params: Argon2Params | None = None) -> None:
+        if self._state != VaultState.LOCKED:
+            raise VaultStateError("Vault session must be locked before initialize")
+        if not password:
+            raise ValueError("Master password must not be empty")
+        chosen_params = params or Argon2Params()
+        chosen_params.validate()
+        save(self._path, password, {}, params=chosen_params)
+        self._entries = {}
+        self._params = chosen_params
+        self._master_buf = bytearray(password.encode("utf-8"))
+        self._transition(VaultState.UNLOCKED)
+
+    def unlock(self, password: str, params_override: Argon2Params | None = None) -> None:
+        if self._state != VaultState.LOCKED:
+            raise VaultStateError("Vault session is already unlocked")
+        data, header_params = load_with_params(self._path, password, params_override=params_override)
+        self._entries = data
+        self._params = header_params
+        self._master_buf = bytearray(password.encode("utf-8"))
+        self._transition(VaultState.UNLOCKED)
+
+    def add(self, name: str, username: str, password: str, notes: str = "") -> None:
+        entries = self._require_unlocked()
+        add_entry(entries, name, username, password, notes)
+        self._transition(VaultState.DIRTY)
+
+    def get(self, name: str) -> dict | None:
+        entries = self._require_unlocked()
+        entry = get_entry(entries, name)
+        return dict(entry) if entry is not None else None
+
+    def list(self) -> list[str]:
+        entries = self._require_unlocked()
+        return list_entries(entries)
+
+    def delete(self, name: str) -> bool:
+        entries = self._require_unlocked()
+        deleted = delete_entry(entries, name)
+        if deleted:
+            self._transition(VaultState.DIRTY)
+        return deleted
+
+    def save(self) -> None:
+        entries = self._require_unlocked()
+        if self._master_buf is None:
+            raise VaultStateError("Vault session has no active credentials")
+        master = self._master_buf.decode("utf-8")
+        save(self._path, master, entries, params=self._params)
+        if self._state == VaultState.DIRTY:
+            self._transition(VaultState.UNLOCKED)
+
+    def lock(self) -> None:
+        self._transition(VaultState.LOCKED)
+        if self._master_buf is not None:
+            zeroize(self._master_buf)
+            self._master_buf = None
+        if self._entries is not None:
+            self._entries.clear()
+            self._entries = None
+        self._params = None
+
+    def __enter__(self) -> "VaultSession":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._state != VaultState.LOCKED:
+            self.lock()
